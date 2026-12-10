@@ -5,12 +5,13 @@
  *                 datagrams lost; and a room found with no beacon heard, by a SEEK
  *    Version:     0.2.0
  *    Created:     06-11-2026
- *    Modified:    11-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
  *    The game: a number every device steps with every slot's inputs at each frame. Checked: the rooms (the beacon,
- *    JOIN by it and by the address, the list, the slots), the same frames on every device, the frames held while a
+ *    JOIN by it and by the address, the list, the slots), the host's FREE PLAY in its room's beacon and its game's
+ *    START (none where it set none), the same frames on every device, the frames held while a
  *    device is not heard and for whom, a device gone after 3 seconds (the others go on without it), a device out of
  *    step (its hash), the host gone.
  *
@@ -177,6 +178,7 @@ static void rooms_by_seek(void)
 	check(found == 1 && rooms[0].host.ip == 0x7F000001u && rooms[0].host.port == lan_port(host) && !rooms[0].playing,
 		"the room's host where its answer came from: its own socket");
 	check(lan_rooms(seeker, rooms) == 1, "the room kept while its host answers");
+	check(found == 1 && !rooms[0].free_play, "no FREE PLAY in a room whose host set none");
 	check(others == 0, "and no room for the device that seeks where no host listens");
 	if (found)
 		lan_join(seeker, &rooms[0]);
@@ -231,6 +233,7 @@ int main(void)
 	}
 
 	/* the rooms */
+	lan_set_free_play(host->lan, true);
 	check(lan_host(host->lan), "the host's room");
 	lan_search(searcher->lan);
 	{
@@ -245,6 +248,7 @@ int main(void)
 		found = lan_rooms(searcher->lan, rooms);
 	}
 	check(found == 1 && strcmp(rooms[0].name, "HOST") == 0, "the room found, its host's name");
+	check(found == 1 && rooms[0].free_play, "the room's FREE PLAY in its beacon");
 	if (found)
 		lan_join(searcher->lan, &rooms[0]);
 	for (ticks = 0; ticks < 400 && (lan_role_of(searcher->lan) != LAN_IN_ROOM || lan_role_of(pair->lan) != LAN_IN_ROOM
@@ -266,6 +270,8 @@ int main(void)
 	check(lan_start(host->lan, "SETTINGS", 8), "the host's START");
 	tick_all(1500);
 	check(host->started && searcher->started && pair->started, "the game started on every device");
+	check(lan_free_play(host->lan) && lan_free_play(searcher->lan) && lan_free_play(pair->lan),
+		"the game's FREE PLAY on every device, from its START");
 	check(host->first_slot == 0 && ((pair->first_slot == 1 && searcher->first_slot == 3)
 		|| (searcher->first_slot == 1 && pair->first_slot == 2)), "the slots: the host's first, then in the list's order");
 	check(least_run() > 1400, "frames run with a tenth of the datagrams lost");

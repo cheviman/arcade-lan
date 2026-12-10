@@ -4,9 +4,9 @@
  *                 played in lockstep through the room's host (every device runs the same frames with every player's
  *                 inputs), or linked (each device runs its own game and sends the others a block of its own each
  *                 frame, as linked cabinets do)
- *    Version:     0.3.0
+ *    Version:     0.4.0
  *    Created:     06-11-2026
- *    Modified:    11-11-2026
+ *    Modified:    10-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -35,6 +35,11 @@
  *    with ARCADE_LAN_NO_BROADCAST (CMake's option of that name; Apple's systems alone): the device then finds the
  *    rooms, and its own is found, by datagrams to each address of its local networks (lan_config's seek_port,
  *    lan_hold_sweep). Every device, built so or not, answers the devices that look for rooms that way.
+ *
+ *    A room's FREE PLAY (lan_set_free_play, its host's): no end to a player's continues in its game. The library
+ *    carries it, in the room's beacon (lan_room's free_play: JOIN can show it) and in its START (lan_free_play, every
+ *    device's the same); the game keeps to it. A game that does changes its lan_config's version with it, so that its
+ *    devices without it, which would play its game with their own continues, do not meet those with it.
  */
 #ifndef ARCADE_LAN_H
 #define ARCADE_LAN_H
@@ -102,6 +107,7 @@ typedef struct
 	char name[LAN_NAME_LENGTH + 1];    /* its host's */
 	int devices, players;
 	bool playing;                      /* its game going on: it takes no one */
+	bool free_play;                    /* its host's FREE PLAY (lan_set_free_play; none from a library before 0.4.0) */
 	lan_address host;
 } lan_room;
 
@@ -150,6 +156,13 @@ bool lan_start(lan_device *device, const void *settings, size_t size);
 /* True once, as the game starts on this device: its settings ('settings' at least LAN_SETTINGS_MOST bytes), and the
    slot this device's first player takes */
 bool lan_game_started(lan_device *device, void *settings, size_t *size, int *first_slot);
+
+/* The room's FREE PLAY, its host's: no end to a player's continues in its game, which the game keeps to. In the
+   room's beacon (lan_room's free_play) and in the START that begins its game; set before HOST and START */
+void lan_set_free_play(lan_device *device, bool free_play);
+
+/* The game's FREE PLAY, as its START gave it (the host's when it started it): every device's the same */
+bool lan_free_play(const lan_device *device);
 
 /* This device's players' controls (players x input_bytes, its first player's first), which play 'delay' frames on:
    at each of its frames (taken when the frame they are for has none yet) */

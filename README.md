@@ -70,6 +70,22 @@ goes on: the room's devices then). `lan_members` gives the room's list (the host
 the slots in the list's order), `lan_problem` what went wrong ("NO NETWORK", "ROOM FULL", "ROOM PLAYING", "NO ANSWER",
 "HOST GONE", "OUT OF STEP", "LEFT OUT").
 
+### FREE PLAY
+
+A room's host can give its room FREE PLAY, so that a player's continues never run out in its game (TMNT's players
+asked for it: its LAN game had Splinter Way's 3). The library only carries the choice. The game itself keeps to it:
+
+```c
+lan_set_free_play(device, chosen);    /* the host's, before lan_host (its beacon says it) and lan_start */
+lan_rooms(device, rooms);             /* JOIN: rooms[n].free_play */
+lan_free_play(device);                /* once lan_game_started: the game's, as its START gave it, every device's */
+```
+
+It is a byte after the beacon's own fields and after the START's settings (0.4.0). A library before it reads up to
+them as it did and ignores the byte, and a library with it reads an older device's room and game as having no FREE
+PLAY, so the protocol's number did not change. A game that keeps to it changes its `lan_config`'s version with it:
+its devices without it would play the game with their own continues and go out of step.
+
 ### Where the system refuses broadcasts
 
 iOS sends and receives UDP broadcasts only with Apple's multicast entitlement

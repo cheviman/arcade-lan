@@ -64,6 +64,8 @@
 #define SENT_MOST           16         /* the frames a datagram carries */
 #define PACKET_MOST         1400
 #define SLOT_BYTES          LAN_INPUT_BYTES
+#define RULE_FREE_PLAY      0x01u      /* the room's rules, a byte past a beacon's and a START's own (0.4.0: none
+                                          before, read as 0; a library before it reads up to it, as it did) */
 
 static const char *const NO_NETWORK = "NO NETWORK";
 static const char *const ROOM_FULL = "ROOM FULL";
@@ -161,8 +163,11 @@ struct lan_device
 	uint32_t rooms_heard[LAN_ROOMS];
 	int room_count;
 
+	bool free_play;            /* the room's FREE PLAY, its host's (lan_set_free_play): in its beacon and its START */
+
 	/* the game */
 	uint8_t serial;            /* its START's */
+	bool game_free_play;       /* the game's, as its START gave it */
 	uint8_t settings[LAN_SETTINGS_MOST];
 	size_t settings_size;
 	bool started_new;
@@ -576,6 +581,7 @@ static void put_beacon(const lan_device *device, writer *out)
 	put8(out, (uint32_t)device->member_count);
 	put8(out, (uint32_t)room_players(device));
 	put8(out, device->role == LAN_PLAYING && !linked(device) ? 1u : 0u);    /* (a linked room takes devices) */
+	put8(out, device->free_play ? RULE_FREE_PLAY : 0u);
 }
 
 static void send_beacon(lan_device *device)
@@ -698,6 +704,7 @@ static void send_start(lan_device *device, lan_address to)
 	put16(&out, (uint32_t)device->settings_size);
 	for (size_t at = 0; at < device->settings_size; at++)
 		put8(&out, device->settings[at]);
+	put8(&out, device->game_free_play ? RULE_FREE_PLAY : 0u);
 	send_datagram(device, to, &out);
 }
 
@@ -882,6 +889,7 @@ static void heard_beacon(lan_device *device, reader *in, uint32_t room, lan_addr
 	heard.host = from;
 	if (in->short_of || !room)
 		return;
+	heard.free_play = (get8(in) & RULE_FREE_PLAY) != 0u;    /* (a library before 0.4.0's beacon ends before it) */
 	for (index = 0; index < device->room_count && device->rooms[index].room != room; index++)
 		;
 	if (index == device->room_count)
@@ -1008,6 +1016,7 @@ static void heard_start(lan_device *device, reader *in)
 	const int count = (int)get8(in);
 	member members[LAN_DEVICES];
 	size_t size;
+	bool free_play;
 
 	if (device->role == LAN_PLAYING && serial == device->serial)
 	{
@@ -1033,6 +1042,7 @@ static void heard_start(lan_device *device, reader *in)
 		device->settings[at] = (uint8_t)get8(in);
 	if (in->short_of || member_index(device, device->id) < 0)
 		return;
+	free_play = (get8(in) & RULE_FREE_PLAY) != 0u;    /* (a library before 0.4.0's START ends before it) */
 	if (linked(device))
 	{
 		/* the game's devices, the room's list as it is (it takes devices while the game goes on) */
@@ -1050,6 +1060,7 @@ static void heard_start(lan_device *device, reader *in)
 		if (!listed)
 			return;
 		device->settings_size = size;
+		device->game_free_play = free_play;
 		device->serial = serial;
 		start_link(device, ids, players, count);
 		host = link_member_of(device, device->members[0].id);
@@ -1069,6 +1080,7 @@ static void heard_start(lan_device *device, reader *in)
 	device->members[0].address = device->host_address;
 	give_slots(device);
 	device->settings_size = size;
+	device->game_free_play = free_play;
 	device->serial = serial;
 	start_game(device);
 }
@@ -1656,6 +1668,7 @@ bool lan_start(lan_device *device, const void *settings, size_t size)
 	if (size)
 		memcpy(device->settings, settings, size);
 	device->settings_size = size;
+	device->game_free_play = device->free_play;
 	if (linked(device))
 	{
 		/* (another game while one goes on: the room's devices now) */
@@ -1689,6 +1702,17 @@ bool lan_game_started(lan_device *device, void *settings, size_t *size, int *fir
 	if (first_slot)
 		*first_slot = device->first_slot;
 	return true;
+}
+
+void lan_set_free_play(lan_device *device, bool free_play)
+{
+	if (device)
+		device->free_play = free_play;
+}
+
+bool lan_free_play(const lan_device *device)
+{
+	return device && device->game_free_play;
 }
 
 void lan_give_inputs(lan_device *device, const uint8_t *inputs)
