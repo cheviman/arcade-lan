@@ -2,9 +2,9 @@
  *    Name:        lan.c
  *    Description: the rooms (a host's beacons, JOIN, the room's list) and the game, in lockstep through the host or
  *                 linked (each device's block to every other)
- *    Version:     0.3.0
+ *    Version:     0.5.0
  *    Created:     06-11-2026
- *    Modified:    11-11-2026
+ *    Modified:    19-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -24,6 +24,17 @@
  *    room, so a device without them takes neither for its own: the protocol's number stays. A SEEK is answered only
  *    at the seeks' port, to an address of a local network (a private one, or the device's own) and 16 times a second
  *    at most: it is anyone's to send, under any address, and a host is not to be made to send its beacons elsewhere.
+ *
+ *    A room with a code (lan_host_coded: four letters at random, which its host shows and its players tell each other)
+ *    says so in its beacon, but never the code. Every datagram of such a room but a beacon, a SEEK and a REFUSED ends
+ *    with a tag: SipHash-2-4 of the bytes before it, keyed by the game's letters and the code. A device joining it
+ *    with a code tags its JOIN so; the host takes a JOIN whose tag is wrong for a wrong code (REFUSED, WRONG CODE), 8 a
+ *    second at most and none checked past them in that second, so that a code is not to be found by trying them all;
+ *    and every device drops any other datagram of the room whose tag is wrong. A device that does not know the code
+ *    can neither join the room nor speak for one of its devices, whatever it overhears; the code never travels. It
+ *    keeps a room to those it was told to, not a secret from a device that takes the room's datagrams and tries the
+ *    codes on them: the datagrams are not hidden, and a code of four letters is soon found that way. Protocol 3: a
+ *    device of the library before the codes is not heard.
  *
  *    The game: at its START every device runs frame 0 on, each frame only once it has every slot's inputs for it. A
  *    device's players' controls given at a frame play 'delay' frames on (the first 'delay' frames have none); it sends
@@ -47,7 +58,7 @@
 #include <string.h>
 #include <time.h>
 
-#define PROTOCOL            2          /* the library's datagrams: another's are not heard */
+#define PROTOCOL            3          /* the library's datagrams: another's are not heard (3: the rooms' codes) */
 #define BEACON_FRAMES       30         /* a room's beacon, every half second */
 #define LIST_FRAMES         30         /* and its list, to its devices */
 #define SEEK_FRAMES         60         /* a search's SEEK, every second */
@@ -64,8 +75,11 @@
 #define SENT_MOST           16         /* the frames a datagram carries */
 #define PACKET_MOST         1400
 #define SLOT_BYTES          LAN_INPUT_BYTES
-#define RULE_FREE_PLAY      0x01u      /* the room's rules, a byte past a beacon's and a START's own (0.4.0: none
-                                          before, read as 0; a library before it reads up to it, as it did) */
+#define RULE_FREE_PLAY      0x01u      /* the room's rules, a byte past a beacon's own (and past a START's: FREE
+                                          PLAY alone) */
+#define RULE_CODED          0x02u      /* (a beacon's: the room asks for its code) */
+#define TAG_BYTES           8          /* a coded room's datagrams' tag, at their end */
+#define CODES_CHECKED       8          /* the wrong codes a host takes in a second, at most */
 
 static const char *const NO_NETWORK = "NO NETWORK";
 static const char *const ROOM_FULL = "ROOM FULL";
@@ -74,12 +88,13 @@ static const char *const NO_ANSWER = "NO ANSWER";
 static const char *const HOST_GONE = "HOST GONE";
 static const char *const OUT_OF_STEP = "OUT OF STEP";
 static const char *const LEFT_OUT = "LEFT OUT";
+static const char *const WRONG_CODE = "WRONG CODE";
 
 /* (PACKET_SEEK: a device looking for rooms asks their hosts for their beacons; of no room, a device that does not
    know it takes it for none of its own) */
 enum { PACKET_BEACON = 1, PACKET_JOIN, PACKET_LIST, PACKET_LEAVE, PACKET_REFUSED, PACKET_START, PACKET_INPUT,
 	PACKET_FRAMES, PACKET_BLOCK, PACKET_SEEK };
-enum { REFUSED_FULL = 1, REFUSED_PLAYING };
+enum { REFUSED_FULL = 1, REFUSED_PLAYING, REFUSED_CODE };
 
 #define MEMBER_GONE         0x01u      /* a LIST's member flags */
 #define MEMBER_SILENT       0x02u
@@ -190,6 +205,14 @@ struct lan_device
 	uint8_t status;            /* what this device says of itself */
 	link_member game[LAN_DEVICES];    /* the game's devices, as its START listed them */
 	int game_count;
+
+	/* the room's code (lan_host_coded, lan_join_coded): the key of its datagrams' tags; the host's wrong codes taken in
+	   the second since 'checking_since' */
+	bool coded;
+	char code[LAN_CODE_LENGTH + 1];
+	uint8_t key[16];
+	uint32_t checking_since;
+	int codes_checked;
 };
 
 /* ---- bytes ---- */
@@ -299,6 +322,102 @@ static void get_name(reader *in, char name[LAN_NAME_LENGTH + 1])
 	clean_name(name, raw);
 }
 
+/* ---- the rooms' codes ---- */
+
+static uint64_t lan_rotl(uint64_t x, int n)
+{
+	return (x << n) | (x >> (64 - n));
+}
+
+#define LAN_SIPROUND(v) \
+	do { \
+		v[0] += v[1]; v[1] = lan_rotl(v[1], 13); v[1] ^= v[0]; v[0] = lan_rotl(v[0], 32); \
+		v[2] += v[3]; v[3] = lan_rotl(v[3], 16); v[3] ^= v[2]; \
+		v[0] += v[3]; v[3] = lan_rotl(v[3], 21); v[3] ^= v[0]; \
+		v[2] += v[1]; v[1] = lan_rotl(v[1], 17); v[1] ^= v[2]; v[2] = lan_rotl(v[2], 32); \
+	} while (0)
+
+/* The 8 bytes from 'bytes' as a little-endian number, of 'count' of them (the rest 0) */
+static uint64_t little64(const uint8_t *bytes, size_t count)
+{
+	uint64_t value = 0;
+
+	for (size_t at = 0; at < count; at++)
+		value |= (uint64_t)bytes[at] << (8 * at);
+	return value;
+}
+
+/* SipHash-2-4 (Aumasson and Bernstein): the 64-bit keyed hash of 'size' bytes */
+static uint64_t lan_siphash(const uint8_t key[16], const void *data, size_t size)
+{
+	const uint8_t *bytes = (const uint8_t *)data;
+	const uint64_t k0 = little64(key, 8), k1 = little64(key + 8, 8);
+	uint64_t v[4], word;
+	size_t at;
+
+	v[0] = k0 ^ 0x736f6d6570736575ull;
+	v[1] = k1 ^ 0x646f72616e646f6dull;
+	v[2] = k0 ^ 0x6c7967656e657261ull;
+	v[3] = k1 ^ 0x7465646279746573ull;
+	for (at = 0; at + 8 <= size; at += 8)
+	{
+		word = little64(bytes + at, 8);
+		v[3] ^= word;
+		LAN_SIPROUND(v);
+		LAN_SIPROUND(v);
+		v[0] ^= word;
+	}
+	word = little64(bytes + at, size - at) | (uint64_t)(size & 0xFFu) << 56;
+	v[3] ^= word;
+	LAN_SIPROUND(v);
+	LAN_SIPROUND(v);
+	v[0] ^= word;
+	v[2] ^= 0xFFu;
+	LAN_SIPROUND(v);
+	LAN_SIPROUND(v);
+	LAN_SIPROUND(v);
+	LAN_SIPROUND(v);
+	return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
+
+/* The room's code (its letters in upper case, as given) and the key of its tags: SipHash of the game's letters and the
+   code, under two keys of the library's own */
+static void set_code(lan_device *device, const char *code)
+{
+	static const uint8_t first[16] = { 'a', 'r', 'c', 'a', 'd', 'e', '-', 'l', 'a', 'n', ' ', 'r', 'o', 'o', 'm', 's' };
+	static const uint8_t second[16] = { 'c', 'o', 'd', 'e', 's', ' ', 'o', 'f', ' ', 't', 'h', 'e', ' ', 'k', 'e', 'y' };
+	uint8_t text[4 + LAN_CODE_LENGTH];
+	uint64_t half;
+	int length;
+
+	for (length = 0; length < LAN_CODE_LENGTH && code[length]; length++)
+		device->code[length] = code[length] >= 'a' && code[length] <= 'z' ? (char)(code[length] - 'a' + 'A') : code[length];
+	device->code[length] = '\0';
+	memcpy(text, device->config.game, 4);
+	memcpy(text + 4, device->code, (size_t)length);
+	half = lan_siphash(first, text, 4u + (size_t)length);
+	for (int at = 0; at < 8; at++)
+		device->key[at] = (uint8_t)(half >> (8 * at));
+	half = lan_siphash(second, text, 4u + (size_t)length);
+	for (int at = 0; at < 8; at++)
+		device->key[8 + at] = (uint8_t)(half >> (8 * at));
+	device->coded = true;
+}
+
+/* Whether a datagram of the room is tagged: all but a beacon, a SEEK and a REFUSED (which a device with a wrong code
+   is to hear) */
+static bool tagged_kind(int kind)
+{
+	return kind != PACKET_BEACON && kind != PACKET_SEEK && kind != PACKET_REFUSED;
+}
+
+/* Whether the datagram's last TAG_BYTES are the tag of the bytes before them, under the room's key */
+static bool tag_right(const lan_device *device, const uint8_t *bytes, size_t size)
+{
+	return size >= TAG_BYTES
+		&& little64(bytes + size - TAG_BYTES, TAG_BYTES) == lan_siphash(device->key, bytes, size - TAG_BYTES);
+}
+
 /* A datagram's start: the game, the library's and the game's versions, its kind, who sends it, of what room */
 static void put_header(const lan_device *device, writer *out, int kind)
 {
@@ -314,6 +433,9 @@ static void put_header(const lan_device *device, writer *out, int kind)
 
 static void send_from(lan_device *device, lan_socket socket, lan_address to, const writer *out)
 {
+	uint8_t bytes[PACKET_MOST + TAG_BYTES];
+	size_t size = out->size;
+
 	if (out->size > sizeof(out->bytes) || !to.ip)
 		return;
 	if (device->config.loss > 0)
@@ -322,7 +444,20 @@ static void send_from(lan_device *device, lan_socket socket, lan_address to, con
 		if ((int)((device->random >> 16) % 100u) < device->config.loss)
 			return;
 	}
-	lan_udp_send(socket, to, out->bytes, out->size);
+	if (!device->coded || size < 7 || !tagged_kind(out->bytes[6]))
+	{
+		lan_udp_send(socket, to, out->bytes, out->size);
+		return;
+	}
+	/* (a coded room's: its tag after it) */
+	{
+		const uint64_t tag = lan_siphash(device->key, out->bytes, size);
+
+		memcpy(bytes, out->bytes, size);
+		for (int at = 0; at < TAG_BYTES; at++)
+			bytes[size++] = (uint8_t)(tag >> (8 * at));
+		lan_udp_send(socket, to, bytes, size);
+	}
 }
 
 /* From the device's own socket: every datagram but a SEEK */
@@ -393,6 +528,8 @@ static void leave_room(lan_device *device, lan_role role)
 	device->seek_socket = LAN_NO_SOCKET;
 	device->role = role;
 	device->room = 0;
+	device->coded = false;
+	device->code[0] = '\0';
 	device->member_count = 0;
 	device->game_count = 0;
 	device->waiting_for = NOBODY;
@@ -581,7 +718,7 @@ static void put_beacon(const lan_device *device, writer *out)
 	put8(out, (uint32_t)device->member_count);
 	put8(out, (uint32_t)room_players(device));
 	put8(out, device->role == LAN_PLAYING && !linked(device) ? 1u : 0u);    /* (a linked room takes devices) */
-	put8(out, device->free_play ? RULE_FREE_PLAY : 0u);
+	put8(out, (device->free_play ? RULE_FREE_PLAY : 0u) | (device->coded ? RULE_CODED : 0u));
 }
 
 static void send_beacon(lan_device *device)
@@ -878,6 +1015,7 @@ static bool take_over(lan_device *device)
 static void heard_beacon(lan_device *device, reader *in, uint32_t room, lan_address from)
 {
 	lan_room heard;
+	uint32_t rules;
 	int index;
 
 	memset(&heard, 0, sizeof(heard));
@@ -886,10 +1024,12 @@ static void heard_beacon(lan_device *device, reader *in, uint32_t room, lan_addr
 	heard.devices = (int)get8(in);
 	heard.players = (int)get8(in);
 	heard.playing = get8(in) != 0u;
+	rules = get8(in);
+	heard.free_play = (rules & RULE_FREE_PLAY) != 0u;
+	heard.coded = (rules & RULE_CODED) != 0u;
 	heard.host = from;
 	if (in->short_of || !room)
 		return;
-	heard.free_play = (get8(in) & RULE_FREE_PLAY) != 0u;    /* (a library before 0.4.0's beacon ends before it) */
 	for (index = 0; index < device->room_count && device->rooms[index].room != room; index++)
 		;
 	if (index == device->room_count)
@@ -944,6 +1084,18 @@ static void heard_join(lan_device *device, reader *in, uint32_t sender, lan_addr
 	give_slots(device);
 	device->list_version++;
 	device->list_changed = true;
+}
+
+/* The host: whether another wrong code may be taken this second (CODES_CHECKED a second; past them, no JOIN of a
+   device not in the room is checked until the next) */
+static bool code_checked(lan_device *device)
+{
+	if (device->clock - device->checking_since >= SEEK_FRAMES)
+	{
+		device->checking_since = device->clock;
+		device->codes_checked = 0;
+	}
+	return device->codes_checked < CODES_CHECKED;
 }
 
 /* A client: its host's list */
@@ -1225,6 +1377,26 @@ static void take_datagram(lan_device *device, const uint8_t *bytes, size_t size,
 	room = get32(&in);
 	if (in.short_of || sender == device->id)
 		return;
+	/* a coded room's datagram: its tag right, or dropped; a JOIN of a device not in it, its code wrong (so many a
+	   second) */
+	if (device->coded && tagged_kind(kind))
+	{
+		const bool joining = kind == PACKET_JOIN && at_port == AT_OWN && lan_hosting(device)
+			&& (room == device->room || room == 0) && member_index(device, sender) < 0;
+
+		if (joining && !code_checked(device))
+			return;
+		if (!tag_right(device, bytes, size))
+		{
+			if (joining)
+			{
+				device->codes_checked++;
+				send_refused(device, from, REFUSED_CODE);
+			}
+			return;
+		}
+		in.size = size - TAG_BYTES;
+	}
 	if (kind == PACKET_BEACON)
 	{
 		if (at_port == AT_BEACONS && device->role == LAN_SEARCHING)
@@ -1314,7 +1486,8 @@ static void take_datagram(lan_device *device, const uint8_t *bytes, size_t size,
 				const int reason = (int)get8(&in);
 
 				leave_room(device, LAN_OFF);
-				set_problem(device, reason == REFUSED_PLAYING ? ROOM_PLAYING : ROOM_FULL);
+				set_problem(device, reason == REFUSED_PLAYING ? ROOM_PLAYING : reason == REFUSED_CODE ? WRONG_CODE
+					: ROOM_FULL);
 			}
 			break;
 		case PACKET_START:
@@ -1565,6 +1738,32 @@ bool lan_host(lan_device *device)
 	return true;
 }
 
+bool lan_host_coded(lan_device *device)
+{
+	static uint32_t made;
+	const char letters[] = LAN_CODE_LETTERS;
+	const uint8_t key[16] = { 0 };
+	uint32_t seed[5];
+	char code[LAN_CODE_LENGTH + 1];
+	uint64_t random;
+
+	if (!lan_host(device))
+		return false;
+	/* (four letters at random: the time, the clock, the device, the codes made and where the stack is, hashed) */
+	seed[0] = (uint32_t)time(NULL);
+	seed[1] = (uint32_t)clock();
+	seed[2] = device->id;
+	seed[3] = ++made;
+	seed[4] = (uint32_t)(uintptr_t)&random;
+	random = lan_siphash(key, seed, sizeof(seed));
+	for (int at = 0; at < LAN_CODE_LENGTH; at++, random >>= 5)
+		code[at] = letters[random & 31u];
+	code[LAN_CODE_LENGTH] = '\0';
+	set_code(device, code);
+	send_beacon(device);    /* (as a coded room's) */
+	return true;
+}
+
 void lan_search(lan_device *device)
 {
 	if (!device)
@@ -1593,6 +1792,11 @@ int lan_rooms(const lan_device *device, lan_room rooms[LAN_ROOMS])
 
 bool lan_join(lan_device *device, const lan_room *room)
 {
+	return lan_join_coded(device, room, NULL);
+}
+
+bool lan_join_coded(lan_device *device, const lan_room *room, const char *code)
+{
 	if (!device || !room || !room->host.ip || !room->host.port)
 		return false;
 	lan_leave(device);
@@ -1602,7 +1806,18 @@ bool lan_join(lan_device *device, const lan_room *room)
 	device->member_count = 0;
 	device->joining_since = device->clock;
 	device->role = LAN_JOINING;
+	/* (the code for a room that asks for one, or one joined by its host's address, whose beacon is not known) */
+	if (code && code[0] && (room->coded || room->room == 0))
+		set_code(device, code);
 	send_join(device);
+	return true;
+}
+
+bool lan_code(const lan_device *device, char code[LAN_CODE_LENGTH + 1])
+{
+	if (!device || !device->coded || device->role == LAN_OFF || device->role == LAN_SEARCHING)
+		return false;
+	memcpy(code, device->code, sizeof(device->code));
 	return true;
 }
 

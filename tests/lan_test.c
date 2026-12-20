@@ -2,10 +2,10 @@
  *    Name:        lan_test.c
  *    Description: the library's test: three devices in one program over 127.0.0.1 (a host, one that finds its room by
  *                 its beacon, one that joins it by its address, with two players), a game of its own, a tenth of the
- *                 datagrams lost; and a room found with no beacon heard, by a SEEK
- *    Version:     0.2.0
+ *                 datagrams lost; a room found with no beacon heard, by a SEEK; and a room with a code
+ *    Version:     0.3.0
  *    Created:     06-11-2026
- *    Modified:    10-12-2026
+ *    Modified:    19-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -18,6 +18,9 @@
  *    The rooms found where no broadcast is heard: a host whose beacons go to a port the devices looking for rooms do
  *    not listen at (what a device hears of them where the system refuses broadcasts), found by the device whose SEEK
  *    it hears and not by the one that seeks at another port; and the addresses a sweep goes to (lan_udp.h's).
+ *
+ *    A room with a code (issue 33 of outrunners-port): its beacon says so, a device joins it with the code alone, and
+ *    a datagram with no tag (a LEAVE written by hand for one of its devices) is dropped, where an open room hears it.
  */
 #include "arcade_lan.h"
 #include "../src/lan_udp.h"
@@ -34,6 +37,8 @@
 #define SEEK_PORT           27735      /* its seeks' port; */
 #define OTHER_BEACON_PORT   27736      /* another device's, */
 #define NOBODYS_SEEK_PORT   27738      /* and the one it seeks at, where no host listens */
+#define CODED_BEACON_PORT   27740      /* the room with a code (its seeks' 27741), */
+#define OPEN_BEACON_PORT    27742      /* and the open one beside it (27743) */
 #define INPUT_BYTES         2
 
 typedef struct
@@ -209,6 +214,208 @@ static void rooms_by_seek(void)
 		&& !lan_udp_local(0xFFFFFFFFu), "a SEEK answered to this device's address or a private network's alone");
 }
 
+/* A LEAVE written by hand, as a device that overheard the room would send it: from 'sender', of 'room', with no tag */
+static void forge_leave(lan_socket socket, uint16_t to_port, uint32_t sender, uint32_t room)
+{
+	uint8_t packet[15];
+	const lan_address to = { LAN_LOOPBACK, to_port };
+
+	memset(packet, 0, sizeof(packet));
+	packet[0] = 'T';
+	packet[1] = 'E';
+	packet[2] = 'S';
+	packet[3] = 'T';
+	packet[4] = 3;
+	packet[5] = 1;
+	packet[6] = 4;
+	packet[7] = (uint8_t)(sender & 0xFF);
+	packet[8] = (uint8_t)((sender >> 8) & 0xFF);
+	packet[9] = (uint8_t)((sender >> 16) & 0xFF);
+	packet[10] = (uint8_t)((sender >> 24) & 0xFF);
+	packet[11] = (uint8_t)(room & 0xFF);
+	packet[12] = (uint8_t)((room >> 8) & 0xFF);
+	packet[13] = (uint8_t)((room >> 16) & 0xFF);
+	packet[14] = (uint8_t)((room >> 24) & 0xFF);
+	lan_udp_send(socket, to, packet, sizeof(packet));
+}
+
+/* A room with a code: found as one, joined with its code alone (WRONG CODE without it, or with another), its game
+   played; a LEAVE with no tag dropped in it, and the same LEAVE heard in an open room */
+static void coded_rooms(void)
+{
+	const lan_config coded_config = { { 'T', 'E', 'S', 'T' }, 1, CODED_BEACON_PORT, INPUT_BYTES, 3, 0, LAN_LOCKSTEP };
+	const lan_config open_config = { { 'T', 'E', 'S', 'T' }, 1, OPEN_BEACON_PORT, INPUT_BYTES, 3, 0, LAN_LOCKSTEP };
+	lan_device *host = lan_open(&coded_config, "Coded", 1);
+	lan_device *finder = lan_open(&coded_config, "Finder", 1);
+	lan_device *wrong = lan_open(&coded_config, "Wrong", 1);
+	lan_device *none = lan_open(&coded_config, "None", 1);
+	lan_room rooms[LAN_ROOMS], wrong_rooms[LAN_ROOMS], none_rooms[LAN_ROOMS];
+	lan_member members[LAN_DEVICES];
+	char code[LAN_CODE_LENGTH + 1], lower[LAN_CODE_LENGTH + 1], wrong_code[LAN_CODE_LENGTH + 1];
+	lan_socket socket;
+	int found = 0, ticks, count, least;
+	const char *problem;
+
+	if (!host || !finder || !wrong || !none)
+	{
+		check(false, "the devices of the coded room");
+		return;
+	}
+
+	check(lan_host_coded(host), "a host with a code");
+	check(lan_code(host, code), "the host's code");
+	{
+		bool letters = strlen(code) == LAN_CODE_LENGTH;
+		for (int at = 0; letters && at < LAN_CODE_LENGTH; at++)
+			letters = strchr(LAN_CODE_LETTERS, code[at]) != NULL;
+		check(letters, "the code's letters, from LAN_CODE_LETTERS");
+	}
+
+	lan_search(finder);
+	lan_search(wrong);
+	lan_search(none);
+	for (ticks = 0; ticks < 400 && !found; ticks++)
+	{
+		lan_update(host);
+		lan_update(finder);
+		lan_update(wrong);
+		lan_update(none);
+		found = lan_rooms(finder, rooms);
+		lan_rooms(wrong, wrong_rooms);
+		lan_rooms(none, none_rooms);
+	}
+	check(found == 1 && rooms[0].coded, "the room found, it says coded");
+
+	{
+		const int letters = (int)strlen(LAN_CODE_LETTERS);
+		const int next = ((int)(strchr(LAN_CODE_LETTERS, code[0]) - LAN_CODE_LETTERS) + 1) % letters;
+
+		wrong_code[0] = LAN_CODE_LETTERS[next];
+		memcpy(wrong_code + 1, code + 1, LAN_CODE_LENGTH - 1);
+		wrong_code[LAN_CODE_LENGTH] = '\0';
+	}
+	lan_join_coded(wrong, &rooms[0], wrong_code);
+	for (ticks = 0; ticks < 400 && (problem = lan_problem(wrong)) == NULL; ticks++)
+	{
+		lan_update(host);
+		lan_update(finder);
+		lan_update(wrong);
+		lan_update(none);
+	}
+	check(problem && strcmp(problem, "WRONG CODE") == 0, "a wrong code: WRONG CODE");
+	check(lan_role_of(wrong) == LAN_OFF, "and the device out of the room");
+
+	lan_join(none, &rooms[0]);
+	for (ticks = 0; ticks < 400 && (problem = lan_problem(none)) == NULL; ticks++)
+	{
+		lan_update(host);
+		lan_update(finder);
+		lan_update(wrong);
+		lan_update(none);
+	}
+	check(problem && strcmp(problem, "WRONG CODE") == 0, "no code to a coded room: WRONG CODE");
+	check(lan_role_of(none) == LAN_OFF, "and the device out of the room");
+
+	for (int at = 0; at < LAN_CODE_LENGTH; at++)
+		lower[at] = (char)(code[at] >= 'A' && code[at] <= 'Z' ? code[at] + 32 : code[at]);
+	lower[LAN_CODE_LENGTH] = '\0';
+	lan_join_coded(finder, &rooms[0], lower);
+	for (ticks = 0; ticks < 400 && (lan_role_of(finder) != LAN_IN_ROOM
+		|| lan_members(host, members) != 2); ticks++)
+	{
+		lan_update(host);
+		lan_update(finder);
+		lan_update(wrong);
+		lan_update(none);
+	}
+	check(lan_role_of(finder) == LAN_IN_ROOM && lan_members(host, members) == 2,
+		"JOIN with the code in lower case");
+	check(lan_code(finder, lower) && strcmp(lower, code) == 0, "the code of the device that joined, the host's");
+
+	socket = lan_udp_open(0, false);
+	for (int copy = 0; copy < 3; copy++)
+		forge_leave(socket, lan_port(host), members[1].id, members[0].id);
+	least = 2;
+	for (ticks = 0; ticks < 100; ticks++)
+	{
+		lan_update(host);
+		lan_update(finder);
+		count = lan_members(host, members);
+		least = count < least ? count : least;
+	}
+	check(least == 2, "a LEAVE with no tag, in a coded room: dropped");
+
+	/* a game in the coded room: its START, INPUTs and FRAMES tagged */
+	check(lan_start(host, "CODED", 5), "the coded room's START");
+	{
+		lan_device *const players[2] = { host, finder };
+		uint32_t frames[2] = { 0, 0 };
+
+		for (ticks = 0; ticks < 300; ticks++)
+			for (int index = 0; index < 2; index++)
+			{
+				uint8_t own[LAN_PLAYERS * INPUT_BYTES] = { 0 }, all[LAN_PLAYERS * INPUT_BYTES];
+
+				lan_update(players[index]);
+				lan_game_started(players[index], NULL, NULL, NULL);
+				if (lan_role_of(players[index]) != LAN_PLAYING)
+					continue;
+				own[0] = (uint8_t)ticks;
+				lan_give_inputs(players[index], own);
+				if (lan_next_frame(players[index], all))
+					frames[index]++;
+			}
+		check(frames[0] > 250 && frames[1] > 250, "its game run on both devices");
+	}
+
+	{
+		lan_device *open_host = lan_open(&open_config, "Open", 1);
+		lan_device *joiner = lan_open(&open_config, "Joiner", 1);
+		const lan_address by_address = { LAN_LOOPBACK, lan_port(open_host) };
+		const lan_room by_addr_room = lan_room_at(by_address);
+
+		if (!open_host || !joiner)
+		{
+			check(false, "the devices of the open room");
+			lan_udp_close(socket);
+			lan_close(host);
+			lan_close(finder);
+			lan_close(wrong);
+			lan_close(none);
+			return;
+		}
+		lan_host(open_host);
+		lan_join(joiner, &by_addr_room);
+		for (ticks = 0; ticks < 400 && lan_members(open_host, members) != 2; ticks++)
+		{
+			lan_update(open_host);
+			lan_update(joiner);
+		}
+		check(lan_members(open_host, members) == 2, "the open room, its two devices");
+
+		for (int copy = 0; copy < 3; copy++)
+			forge_leave(socket, lan_port(open_host), members[1].id, members[0].id);
+		least = 2;
+		for (ticks = 0; ticks < 100; ticks++)
+		{
+			lan_update(open_host);
+			count = lan_members(open_host, members);
+			least = count < least ? count : least;
+			lan_update(joiner);
+		}
+		check(least == 1, "the same LEAVE in an open room: the device gone (until it asks again)");
+
+		lan_close(joiner);
+		lan_close(open_host);
+	}
+
+	lan_udp_close(socket);
+	lan_close(host);
+	lan_close(finder);
+	lan_close(wrong);
+	lan_close(none);
+}
+
 int main(void)
 {
 	lan_config config = { { 'T', 'E', 'S', 'T' }, 1, BEACON_PORT, INPUT_BYTES, 3, 10 };
@@ -331,6 +538,7 @@ int main(void)
 		lan_close(devices[index].lan);
 
 	rooms_by_seek();
+	coded_rooms();
 	printf(failures ? "%d failed\n" : "all passed\n", failures);
 	return failures ? 1 : 0;
 }

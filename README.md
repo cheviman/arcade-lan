@@ -25,8 +25,9 @@ In lockstep:
 lan_config config = { { 'T', 'M', 'N', 'T' }, 1, 27740, 1, 3, 0 };    /* game, version, beacon port, input bytes, delay */
 lan_device *device = lan_open(&config, "LEONARDO", 1);               /* this device's name, its local players */
 
-/* HOST: */ lan_host(device);
+/* HOST: */ lan_host(device);    /* or lan_host_coded(device), and lan_code(device, code) to show it */
 /* JOIN: */ lan_search(device); ... lan_rooms(device, rooms); lan_join(device, &rooms[n]);
+           /* a room that asks for a code (rooms[n].coded): lan_join_coded(device, &rooms[n], "K7QX") */
 
 /* every frame of the port's, whether the game runs or holds: */
 lan_update(device);
@@ -68,7 +69,16 @@ if (lan_role_of(device) == LAN_PLAYING)
 The host's `lan_start(device, settings, size)` starts the game on every device of its room (linked, again while one
 goes on: the room's devices then). `lan_members` gives the room's list (the host first; each device's players take
 the slots in the list's order), `lan_problem` what went wrong ("NO NETWORK", "ROOM FULL", "ROOM PLAYING", "NO ANSWER",
-"HOST GONE", "OUT OF STEP", "LEFT OUT").
+"HOST GONE", "OUT OF STEP", "LEFT OUT", "WRONG CODE").
+
+### A room with a code
+
+On a network shared with strangers (a dorm, an event, a VPN like Radmin) any device of the game can find an open room,
+fill it with JOINs, or speak for one of its devices with datagrams it overhears. `lan_host_coded` hosts a room with a
+code of four letters at random (`LAN_CODE_LETTERS`: no I, O, 0 or 1), which `lan_code` gives for the port to show and
+its players tell the others; its beacon says it asks for one (`lan_room`'s `coded`), never the code. A device joins it
+with `lan_join_coded` and the code (upper or lower case); without it, or with another, the host refuses it ("WRONG
+CODE"). The code keeps the room to those told it; it hides nothing of the room's datagrams (below).
 
 ### FREE PLAY
 
@@ -85,6 +95,7 @@ It is a byte after the beacon's own fields and after the START's settings (0.4.0
 them as it did and ignores the byte, and a library with it reads an older device's room and game as having no FREE
 PLAY, so the protocol's number did not change. A game that keeps to it changes its `lan_config`'s version with it:
 its devices without it would play the game with their own continues and go out of step.
+Since 0.5.0 (protocol 3, the rooms' codes, below) the beacon's byte also says whether the room asks for a code.
 
 ### Where the system refuses broadcasts
 
@@ -152,6 +163,14 @@ find their rooms. `lan_config`'s last member, `seek_port`, is the port those dev
   slots' inputs are none from then on, linked its block is no longer taken, and the game goes on. The host gone ends a
   game in lockstep for every device; a linked room is hosted on by the next device of its list (each device takes the
   host off its list after 3 seconds unheard, or at its LEAVE).
+- **Codes.** Every datagram of a room with a code but a beacon, a SEEK and a REFUSED ends with a tag: SipHash-2-4 of
+  the bytes before it, keyed by the game's letters and the code. A device joining with a code tags its JOIN; the host
+  refuses one whose tag is wrong (REFUSED, a wrong code), 8 a second at most, and checks no JOIN of a device not in the
+  room past them in that second, so that the codes are not tried at the host's speed. Every device drops any other
+  datagram of the room whose tag is wrong, so a device that does not know the code can neither join nor speak for a
+  device of the room. The code never travels, but the datagrams are not hidden: a device that takes them can try the
+  codes on their tags, and four letters are soon found that way. The codes came with protocol 3, which a device of the
+  library before them does not hear.
 - **Out of step** (lockstep). Each device hands the hash of its state after each frame; the devices send theirs to the
   host, which compares them with its own and tells every device when one differs.
 
@@ -163,7 +182,9 @@ Devices in one program over 127.0.0.1, with a tenth of their datagrams lost:
   joins by the host's address. It checks the rooms and the slots, that every device runs the same frames, the frames
   held for a device unheard, the game going on without a device gone, OUT OF STEP and HOST GONE. Then a room found
   with no beacon heard: a host whose beacons go to a port the others do not listen at, found (and joined) by the
-  device whose SEEK it hears and not by one that seeks at another port; and the addresses a sweep goes to.
+  device whose SEEK it hears and not by one that seeks at another port; and the addresses a sweep goes to. Then a room
+  with a code: its beacon says so, a wrong code and none refused (WRONG CODE), the right one in lower case taken, a
+  LEAVE with no tag dropped (where the same LEAVE is heard in an open room), and its game run.
 - `tests/lan_link_test.c` (linked): four devices. It checks what a device says of itself, every device's newest block
   on every other, a device that joins while the game goes on (in the next one), a device unheard and heard again, a
   device gone (out of the game and of the room; heard again, back in the room only), a device's LEAVE, the host's LEAVE

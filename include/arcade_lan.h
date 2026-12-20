@@ -4,9 +4,9 @@
  *                 played in lockstep through the room's host (every device runs the same frames with every player's
  *                 inputs), or linked (each device runs its own game and sends the others a block of its own each
  *                 frame, as linked cabinets do)
- *    Version:     0.4.0
+ *    Version:     0.5.0
  *    Created:     06-11-2026
- *    Modified:    10-12-2026
+ *    Modified:    19-12-2026
  *    Author:      Sebastian Toyos
  *
  *    license:BSD-3-Clause
@@ -30,6 +30,11 @@
  *        lan_update(device); lan_set_status(device, what the game says of it, as its being in a race);
  *        lan_game_started(device, ...): the game linked, this device the game's device of its own (lan_game_members)
  *        in the game: lan_publish(device, its block); lan_block(device, n, block): the newest of the game's device n
+ *
+ *    A room may have a code (lan_host_coded), for a network shared with strangers (a dorm, an event, a VPN): its host
+ *    shows it (lan_code), its rooms say they ask for one (lan_room's coded), and only a device given it joins
+ *    (lan_join_coded; WRONG CODE otherwise) or is heard in the room. It keeps the room to those told the code, by tags
+ *    on its datagrams; it hides nothing of them.
  *
  *    Where the system refuses UDP broadcasts (iOS without Apple's multicast entitlement) a port builds the library
  *    with ARCADE_LAN_NO_BROADCAST (CMake's option of that name; Apple's systems alone): the device then finds the
@@ -60,6 +65,8 @@ extern "C" {
 #define LAN_SETTINGS_MOST   256    /* the game's settings a START carries, at most */
 #define LAN_DELAY_MOST      8
 #define LAN_BLOCK_MOST      1024   /* LAN_LINK: a device's block, at most */
+#define LAN_CODE_LENGTH     4      /* a room's code: its letters, of LAN_CODE_LETTERS */
+#define LAN_CODE_LETTERS    "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"    /* (no I, O, 0 or 1: none taken for another) */
 
 typedef enum
 {
@@ -108,6 +115,7 @@ typedef struct
 	int devices, players;
 	bool playing;                      /* its game going on: it takes no one */
 	bool free_play;                    /* its host's FREE PLAY (lan_set_free_play; none from a library before 0.4.0) */
+	bool coded;                        /* it asks for its code (lan_join_coded) */
 	lan_address host;
 } lan_room;
 
@@ -136,7 +144,7 @@ lan_role lan_role_of(const lan_device *device);
 bool lan_hosting(const lan_device *device);
 
 /* What went wrong, once (NULL when nothing new): "NO NETWORK", "ROOM FULL", "ROOM PLAYING", "NO ANSWER", "HOST GONE",
-   "OUT OF STEP" */
+   "OUT OF STEP", "WRONG CODE" (LAN_LINK: "LEFT OUT") */
 const char *lan_problem(lan_device *device);
 
 /* The rooms: a room of its own, its beacons sent; the rooms on the network looked for; joining one; out of a room
@@ -146,6 +154,13 @@ void lan_search(lan_device *device);
 int lan_rooms(const lan_device *device, lan_room rooms[LAN_ROOMS]);
 bool lan_join(lan_device *device, const lan_room *room);
 void lan_leave(lan_device *device);
+
+/* A room of its own with a code of LAN_CODE_LENGTH letters at random; joining a room with a code (upper or lower case;
+   NULL or "" none: a room that asks for one refuses it, WRONG CODE); the code of the room this device hosts or is in
+   (false where it has none) */
+bool lan_host_coded(lan_device *device);
+bool lan_join_coded(lan_device *device, const lan_room *room, const char *code);
+bool lan_code(const lan_device *device, char code[LAN_CODE_LENGTH + 1]);
 
 /* The room's list */
 int lan_members(const lan_device *device, lan_member members[LAN_DEVICES]);
