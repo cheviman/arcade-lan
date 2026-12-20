@@ -3,7 +3,7 @@
  *    Description: the library's test: three devices in one program over 127.0.0.1 (a host, one that finds its room by
  *                 its beacon, one that joins it by its address, with two players), a game of its own, a tenth of the
  *                 datagrams lost; a room found with no beacon heard, by a SEEK; and a room with a code
- *    Version:     0.3.0
+ *    Version:     0.3.1
  *    Created:     06-11-2026
  *    Modified:    19-12-2026
  *    Author:      Sebastian Toyos
@@ -20,7 +20,8 @@
  *    it hears and not by the one that seeks at another port; and the addresses a sweep goes to (lan_udp.h's).
  *
  *    A room with a code (issue 33 of outrunners-port): its beacon says so, a device joins it with the code alone, and
- *    a datagram with no tag (a LEAVE written by hand for one of its devices) is dropped, where an open room hears it.
+ *    a datagram with no tag (a LEAVE written by hand for one of its devices) is dropped, where an open room hears it;
+ *    JOINs under one of its devices' names with a wrong code count against the host's limit like any device's.
  */
 #include "arcade_lan.h"
 #include "../src/lan_udp.h"
@@ -214,10 +215,11 @@ static void rooms_by_seek(void)
 		&& !lan_udp_local(0xFFFFFFFFu), "a SEEK answered to this device's address or a private network's alone");
 }
 
-/* A LEAVE written by hand, as a device that overheard the room would send it: from 'sender', of 'room', with no tag */
-static void forge_leave(lan_socket socket, uint16_t to_port, uint32_t sender, uint32_t room)
+/* A datagram written by hand, as a device that overheard the room would send it: of 'kind', from 'sender', of 'room',
+   its header alone and 'tail' bytes of zeros (a tag, wrong) */
+static void forge(lan_socket socket, uint16_t to_port, int kind, uint32_t sender, uint32_t room, size_t tail)
 {
-	uint8_t packet[15];
+	uint8_t packet[15 + 8];
 	const lan_address to = { LAN_LOOPBACK, to_port };
 
 	memset(packet, 0, sizeof(packet));
@@ -227,7 +229,7 @@ static void forge_leave(lan_socket socket, uint16_t to_port, uint32_t sender, ui
 	packet[3] = 'T';
 	packet[4] = 3;
 	packet[5] = 1;
-	packet[6] = 4;
+	packet[6] = (uint8_t)kind;
 	packet[7] = (uint8_t)(sender & 0xFF);
 	packet[8] = (uint8_t)((sender >> 8) & 0xFF);
 	packet[9] = (uint8_t)((sender >> 16) & 0xFF);
@@ -236,7 +238,13 @@ static void forge_leave(lan_socket socket, uint16_t to_port, uint32_t sender, ui
 	packet[12] = (uint8_t)((room >> 8) & 0xFF);
 	packet[13] = (uint8_t)((room >> 16) & 0xFF);
 	packet[14] = (uint8_t)((room >> 24) & 0xFF);
-	lan_udp_send(socket, to, packet, sizeof(packet));
+	lan_udp_send(socket, to, packet, 15 + (tail < 8 ? tail : 8));
+}
+
+/* A LEAVE with no tag */
+static void forge_leave(lan_socket socket, uint16_t to_port, uint32_t sender, uint32_t room)
+{
+	forge(socket, to_port, 4, sender, room, 0);
 }
 
 /* A room with a code: found as one, joined with its code alone (WRONG CODE without it, or with another), its game
@@ -344,6 +352,29 @@ static void coded_rooms(void)
 		least = count < least ? count : least;
 	}
 	check(least == 2, "a LEAVE with no tag, in a coded room: dropped");
+
+	/* JOINs under the name of the device in the room, with a wrong tag: wrong codes like any device's, 8 answered in
+	   the second and the rest not checked (a device's of the room would otherwise try the codes at the host's speed) */
+	{
+		uint8_t answer[64];
+		lan_address from;
+		size_t size;
+		int refused = 0;
+
+		while (lan_udp_receive(socket, answer, sizeof(answer), &from) > 0)
+			;
+		for (int copy = 0; copy < 20; copy++)
+			forge(socket, lan_port(host), 2, members[1].id, members[0].id, 8);
+		for (ticks = 0; ticks < 10; ticks++)
+		{
+			lan_update(host);
+			lan_update(finder);
+			while ((size = lan_udp_receive(socket, answer, sizeof(answer), &from)) > 0)
+				refused += size > 6 && answer[6] == 5;
+		}
+		check(refused == 8, "wrong JOINs under a room's device's name: 8 refused in the second, the rest not checked");
+		check(lan_members(host, members) == 2 && lan_role_of(finder) == LAN_IN_ROOM, "and the device in the room still");
+	}
 
 	/* a game in the coded room: its START, INPUTs and FRAMES tagged */
 	check(lan_start(host, "CODED", 5), "the coded room's START");

@@ -165,12 +165,14 @@ find their rooms. `lan_config`'s last member, `seek_port`, is the port those dev
   host off its list after 3 seconds unheard, or at its LEAVE).
 - **Codes.** Every datagram of a room with a code but a beacon, a SEEK and a REFUSED ends with a tag: SipHash-2-4 of
   the bytes before it, keyed by the game's letters and the code. A device joining with a code tags its JOIN; the host
-  refuses one whose tag is wrong (REFUSED, a wrong code), 8 a second at most, and checks no JOIN of a device not in the
-  room past them in that second, so that the codes are not tried at the host's speed. Every device drops any other
-  datagram of the room whose tag is wrong, so a device that does not know the code can neither join nor speak for a
-  device of the room. The code never travels, but the datagrams are not hidden: a device that takes them can try the
-  codes on their tags, and four letters are soon found that way. The codes came with protocol 3, which a device of the
-  library before them does not hear.
+  refuses one whose tag is wrong (REFUSED, a wrong code), 8 a second at most, and checks no JOIN past them in that
+  second (one under the name of a device in the room too), so that the codes are not tried at the host's speed; the
+  limit is the host's, not each sender's, so a device that sends wrong codes holds back the others' JOINs for as long
+  as it does. Every device drops any other datagram of the room whose tag is wrong, so a device that does not know the
+  code can neither join nor speak for a device of the room. The code never travels, but the datagrams are not hidden:
+  a device that takes them can try the codes on their tags, and four letters are soon found that way. Nor do the tags
+  tell a datagram sent again from its first. The codes came with protocol 3, which a device of the library before them
+  does not hear.
 - **Out of step** (lockstep). Each device hands the hash of its state after each frame; the devices send theirs to the
   host, which compares them with its own and tells every device when one differs.
 

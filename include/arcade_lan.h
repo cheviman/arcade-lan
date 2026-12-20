@@ -4,7 +4,7 @@
  *                 played in lockstep through the room's host (every device runs the same frames with every player's
  *                 inputs), or linked (each device runs its own game and sends the others a block of its own each
  *                 frame, as linked cabinets do)
- *    Version:     0.5.0
+ *    Version:     0.5.1
  *    Created:     06-11-2026
  *    Modified:    19-12-2026
  *    Author:      Sebastian Toyos
@@ -156,8 +156,9 @@ bool lan_join(lan_device *device, const lan_room *room);
 void lan_leave(lan_device *device);
 
 /* A room of its own with a code of LAN_CODE_LENGTH letters at random; joining a room with a code (upper or lower case;
-   NULL or "" none: a room that asks for one refuses it, WRONG CODE); the code of the room this device hosts or is in
-   (false where it has none) */
+   NULL or "" none: a room that asks for one refuses it, WRONG CODE; one given is kept whatever the room's beacon
+   says, and a room that asks for none does not answer it, NO ANSWER); the code of the room this device hosts or is
+   in (false where it has none) */
 bool lan_host_coded(lan_device *device);
 bool lan_join_coded(lan_device *device, const lan_room *room, const char *code);
 bool lan_code(const lan_device *device, char code[LAN_CODE_LENGTH + 1]);

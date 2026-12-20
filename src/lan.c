@@ -2,7 +2,7 @@
  *    Name:        lan.c
  *    Description: the rooms (a host's beacons, JOIN, the room's list) and the game, in lockstep through the host or
  *                 linked (each device's block to every other)
- *    Version:     0.5.0
+ *    Version:     0.5.1
  *    Created:     06-11-2026
  *    Modified:    19-12-2026
  *    Author:      Sebastian Toyos
@@ -1086,8 +1086,8 @@ static void heard_join(lan_device *device, reader *in, uint32_t sender, lan_addr
 	device->list_changed = true;
 }
 
-/* The host: whether another wrong code may be taken this second (CODES_CHECKED a second; past them, no JOIN of a
-   device not in the room is checked until the next) */
+/* The host: whether another wrong code may be taken this second (CODES_CHECKED a second; past them, no JOIN is
+   checked until the next, a device's of the room included) */
 static bool code_checked(lan_device *device)
 {
 	if (device->clock - device->checking_since >= SEEK_FRAMES)
@@ -1377,12 +1377,12 @@ static void take_datagram(lan_device *device, const uint8_t *bytes, size_t size,
 	room = get32(&in);
 	if (in.short_of || sender == device->id)
 		return;
-	/* a coded room's datagram: its tag right, or dropped; a JOIN of a device not in it, its code wrong (so many a
-	   second) */
+	/* a coded room's datagram: its tag right, or dropped; a JOIN to this host, its code wrong (so many a second:
+	   under the name of a device of the room too, which would otherwise try the codes at the host's speed) */
 	if (device->coded && tagged_kind(kind))
 	{
 		const bool joining = kind == PACKET_JOIN && at_port == AT_OWN && lan_hosting(device)
-			&& (room == device->room || room == 0) && member_index(device, sender) < 0;
+			&& (room == device->room || room == 0);
 
 		if (joining && !code_checked(device))
 			return;
@@ -1806,8 +1806,10 @@ bool lan_join_coded(lan_device *device, const lan_room *room, const char *code)
 	device->member_count = 0;
 	device->joining_since = device->clock;
 	device->role = LAN_JOINING;
-	/* (the code for a room that asks for one, or one joined by its host's address, whose beacon is not known) */
-	if (code && code[0] && (room->coded || room->room == 0))
+	/* (a code given is kept whatever the room's beacon said: a beacon is anyone's to send, and one that said the room
+	   asks for none would have the device join it with no tag, to whoever sent it; a room that does ask for none
+	   does not answer it so, NO ANSWER) */
+	if (code && code[0])
 		set_code(device, code);
 	send_join(device);
 	return true;
